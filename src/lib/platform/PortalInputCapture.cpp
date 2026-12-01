@@ -256,6 +256,33 @@ void PortalInputCapture::claimClipboardOwnership([[maybe_unused]] XdpSession *se
 #endif
 }
 
+// DESKFLOW-PATCH: run the claim on the glib main-loop thread so libportal is
+// never touched from the desktop thread that receives remote clipboard data.
+void PortalInputCapture::claimClipboardOwnershipNow()
+{
+#ifdef HAVE_LIBPORTAL_CLIPBOARD
+  if (!m_glibMainLoop) {
+    return;
+  }
+  auto *context = g_main_loop_get_context(m_glibMainLoop);
+  if (!context) {
+    return;
+  }
+  g_main_context_invoke(
+      context,
+      [](gpointer data) -> gboolean {
+        auto *self = static_cast<PortalInputCapture *>(data);
+        if (self->m_session) {
+          auto *session = xdp_input_capture_session_get_session(self->m_session);
+          self->claimClipboardOwnership(session);
+        }
+        return FALSE;
+      },
+      this
+  );
+#endif
+}
+
 void PortalInputCapture::readClipboardSelection(XdpSession *session) const
 {
 #ifdef HAVE_LIBPORTAL_CLIPBOARD

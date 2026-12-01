@@ -21,11 +21,17 @@
 #include "platform/PortalInputCapture.h"
 #include "platform/PortalRemoteDesktop.h"
 
+#include <QJsonDocument>
+#include <QJsonObject>
+
+#include <cerrno>
 #include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 #include <vector>
 
@@ -479,10 +485,67 @@ void EiComputer::leave()
   m_isOnComputer = false;
 }
 
+// DESKFLOW-CLIP-DUMP: push received clipboard text to the local clipbridge
+// Unix socket so it can be published to the Wayland selection via wl-copy.
+// This bypasses xdg-desktop-portal InputCapture v1 which has no clipboard
+// support on KDE 6.6.7.
+namespace
+{
+void pushClipToBridge(const std::string &text, IClipboard::Format format)
+{
+  constexpr const char *socketPath = "/run/user/1000/deskflow-clip.sock";
+  const char *fmt = (format == IClipboard::Format::HTML) ? "html" : "text";
+
+  QJsonObject obj;
+  obj["format"] = QString::fromUtf8(fmt);
+  obj["text"] = QString::fromStdString(text);
+  const QByteArray payload = QJsonDocument(obj).toJson(QJsonDocument::Compact) + '\n';
+
+  const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+  if (fd < 0) {
+    LOG_DEBUG("DESKFLOW-CLIP-DUMP: socket failed: %s", std::strerror(errno));
+    return;
+  }
+
+  sockaddr_un addr{};
+  addr.sun_family = AF_UNIX;
+  std::strncpy(addr.sun_path, socketPath, sizeof(addr.sun_path) - 1);
+  if (::connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) < 0) {
+    LOG_DEBUG("DESKFLOW-CLIP-DUMP: connect failed: %s", std::strerror(errno));
+    ::close(fd);
+    return;
+  }
+
+  const ssize_t written = ::write(fd, payload.constData(), payload.size());
+  if (written != payload.size()) {
+    LOG_DEBUG("DESKFLOW-CLIP-DUMP: short write %zd/%d", written, payload.size());
+  } else {
+    LOG_DEBUG("DESKFLOW-CLIP-DUMP: pushed fmt=%s bytes=%lld to bridge", fmt, static_cast<long long>(payload.size()));
+  }
+  ::close(fd);
+}
+} // namespace
+
 bool EiComputer::setClipboard(ClipboardID id, const IClipboard *clipboard)
 {
   if (!clipboard) {
     return false;
+  }
+
+  // DESKFLOW-CLIP-DUMP: log the received clipboard payload so we can verify
+  // the remote data actually reaches this host before the portal hand-off.
+  if (id == kClipboardClipboard && clipboard->open(0)) {
+    const std::string text = clipboard->get(IClipboard::Format::Text);
+    const std::string html = clipboard->get(IClipboard::Format::HTML);
+    LOG_DEBUG("DESKFLOW-CLIP-DUMP: text_len=%zu html_len=%zu", text.size(), html.size());
+    if (!text.empty()) {
+      const size_t n = std::min<size_t>(text.size(), 512);
+      LOG_DEBUG("DESKFLOW-CLIP-DUMP: text_head=[%s]", text.substr(0, n).c_str());
+      pushClipToBridge(text, IClipboard::Format::Text);
+    } else if (!html.empty()) {
+      pushClipToBridge(html, IClipboard::Format::HTML);
+    }
+    clipboard->close();
   }
 
   // If using portal input capture, set clipboard there
@@ -491,7 +554,13 @@ bool EiComputer::setClipboard(ClipboardID id, const IClipboard *clipboard)
     if (!targetClipboard) {
       return false;
     }
-    return IClipboard::copy(targetClipboard, clipboard);
+    const bool ok = IClipboard::copy(targetClipboard, clipboard);
+    // DESKFLOW-PATCH: publish the freshly received data to the Wayland portal
+    // selection now; upstream only claims it when input capture activates.
+    if (ok && id == kClipboardClipboard) {
+      m_portalInputCapture->claimClipboardOwnershipNow();
+    }
+    return ok;
   }
 
   // Otherwise use our own clipboard

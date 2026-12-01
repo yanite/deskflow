@@ -34,6 +34,8 @@ public:
 
   // Get the clipboard for the specified ID
   EiClipboard *getClipboard(ClipboardID id) const;
+  // DESKFLOW-PATCH: advertise the cached clipboard to the portal immediately.
+  void claimClipboardOwnershipNow();
   void enable();
   void disable();
   void release();
